@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -380,5 +381,143 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	}
 	if !strings.Contains(rebuildRes.Stdout, rebuilt.dnsAddr) {
 		t.Fatalf("rebuilt worker resolver does not point at the new egress proxy %q:\n%s", rebuilt.dnsAddr, rebuildRes.Stdout)
+	}
+}
+
+// TestDockerDeleteReleasesTaskNetwork is the live regression for the runner's
+// half-failing DELETE /v1/tasks/{id}: with a worker still attached, Docker
+// refuses to delete the task network (403 "has active endpoints"). Delete must
+// remove the worker container first, then drop the task from the map, and the
+// next exec must rebuild worker, proxy and network from the current config.
+// Enable with ARTEX_SANDBOX_DOCKER_TEST=1 after building the local images.
+func TestDockerDeleteReleasesTaskNetwork(t *testing.T) {
+	if os.Getenv("ARTEX_SANDBOX_DOCKER_TEST") != "1" {
+		t.Skip("set ARTEX_SANDBOX_DOCKER_TEST=1 to run live Docker worker isolation tests")
+	}
+
+	wsRoot := t.TempDir()
+	auditRoot := t.TempDir()
+	_ = os.Chmod(wsRoot, 0o755)
+	_ = os.Chmod(auditRoot, 0o755)
+	backend := NewDockerBackend(DockerConfig{
+		SocketPath:        "/var/run/docker.sock",
+		WorkerImage:       DefaultWorkerImage,
+		ProxyImage:        DefaultProxyImage,
+		WorkspaceRoot:     wsRoot,
+		HostWorkspaceRoot: wsRoot,
+		AuditRoot:         auditRoot,
+		HostAuditRoot:     auditRoot,
+		TaskNetPrefix:     "artex-test-task-",
+		EgressNet:         "artex-test-egress-net",
+	})
+	ctx := context.Background()
+	if err := backend.Ping(ctx); err != nil {
+		t.Fatalf("docker ping failed: %v", err)
+	}
+
+	taskID := fmt.Sprintf("e2edel-%d", time.Now().Unix()%100000)
+	netName := "artex-test-task-" + taskID
+	t.Cleanup(func() {
+		_ = backend.Delete(context.Background(), taskID)
+		backend.removeNetwork(context.Background(), "artex-test-egress-net")
+	})
+
+	if err := os.MkdirAll(filepath.Join(wsRoot, taskID), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(filepath.Join(wsRoot, taskID), 0o777)
+	if err := os.MkdirAll(filepath.Join(auditRoot, taskID), 0o777); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chmod(filepath.Join(auditRoot, taskID), 0o777)
+
+	res, err := backend.Exec(ctx, taskID, ExecRequest{
+		Argv:      []string{"bash", "-c", "echo marker > /workspace/marker.txt && echo up"},
+		Workdir:   "/workspace",
+		TimeoutMS: 30000,
+	})
+	if err != nil || !strings.Contains(res.Stdout, "up") {
+		t.Fatalf("initial exec: res=%+v err=%v", res, err)
+	}
+
+	backend.mu.Lock()
+	tc := backend.tasks[taskID]
+	workerID, proxyID := tc.workerID, tc.proxyID
+	backend.mu.Unlock()
+	if workerID == "" || proxyID == "" {
+		t.Fatalf("task did not start a worker and proxy: %+v", tc)
+	}
+
+	// Prove the constraint on the live daemon: while the worker is attached,
+	// Docker refuses to delete the task network.
+	netResp, err := backend.dockerDo(ctx, "DELETE", "/networks/"+netName, nil)
+	if err != nil {
+		t.Fatalf("probe network delete: %v", err)
+	}
+	netResp.Body.Close()
+	if netResp.StatusCode != 403 {
+		t.Logf("probe: docker answered %d for deleting a network with a live endpoint (expected 403 on 26.x)", netResp.StatusCode)
+	}
+
+	if err := backend.Delete(ctx, taskID); err != nil {
+		t.Fatalf("Delete with a live worker attached: %v", err)
+	}
+	if backend.WorkerCount() != 0 {
+		t.Fatalf("Delete left %d tracked tasks", backend.WorkerCount())
+	}
+	for label, id := range map[string]string{"worker": workerID, "proxy": proxyID} {
+		resp, derr := backend.dockerDo(ctx, "GET", "/containers/"+id+"/json", nil)
+		if derr != nil {
+			t.Fatalf("inspect %s %s after Delete: %v", label, id, derr)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			t.Fatalf("%s container %s survived Delete: HTTP %d", label, id, resp.StatusCode)
+		}
+	}
+	nresp, err := backend.dockerDo(ctx, "GET", "/networks/"+netName, nil)
+	if err != nil {
+		t.Fatalf("inspect task network after Delete: %v", err)
+	}
+	nresp.Body.Close()
+	if nresp.StatusCode != 404 {
+		t.Fatalf("task network survived Delete: HTTP %d", nresp.StatusCode)
+	}
+	if _, err := os.Stat(filepath.Join(wsRoot, taskID, "marker.txt")); err != nil {
+		t.Fatalf("Delete removed the workspace: %v", err)
+	}
+
+	// The next exec rebuilds the task from scratch against the current config.
+	if _, err := backend.Exec(ctx, taskID, ExecRequest{
+		Argv:      []string{"bash", "-c", "cat /workspace/marker.txt"},
+		Workdir:   "/workspace",
+		TimeoutMS: 30000,
+	}); err != nil {
+		t.Fatalf("exec after Delete: %v", err)
+	}
+	backend.mu.Lock()
+	rebuilt := backend.tasks[taskID]
+	backend.mu.Unlock()
+	if rebuilt == nil || rebuilt.workerID == "" || rebuilt.proxyID == "" {
+		t.Fatalf("exec after Delete did not rebuild worker and proxy: %+v", rebuilt)
+	}
+	if rebuilt.workerID == workerID || rebuilt.proxyID == proxyID {
+		t.Fatalf("exec after Delete reused removed containers: worker=%q proxy=%q", rebuilt.workerID, rebuilt.proxyID)
+	}
+	wresp, err := backend.dockerDo(ctx, "GET", "/containers/"+rebuilt.workerID+"/json", nil)
+	if err != nil {
+		t.Fatalf("inspect rebuilt worker: %v", err)
+	}
+	defer wresp.Body.Close()
+	var info struct {
+		HostConfig struct {
+			Dns []string `json:"Dns"`
+		} `json:"HostConfig"`
+	}
+	if err := json.NewDecoder(wresp.Body).Decode(&info); err != nil {
+		t.Fatalf("decode rebuilt worker inspect: %v", err)
+	}
+	if len(info.HostConfig.Dns) != 1 || info.HostConfig.Dns[0] != rebuilt.dnsAddr {
+		t.Fatalf("rebuilt worker resolver = %v, want the new proxy address %q", info.HostConfig.Dns, rebuilt.dnsAddr)
 	}
 }
