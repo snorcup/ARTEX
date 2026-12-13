@@ -318,13 +318,67 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 	}
 
 	// 5) Delete removes containers/network while keeping evidence and audit log on disk.
+	backend.mu.Lock()
+	deletedWorker := backend.tasks[taskA].workerID
+	deletedProxy := backend.tasks[taskA].proxyID
+	backend.mu.Unlock()
 	if err := backend.Delete(ctx, taskA); err != nil {
 		t.Fatalf("Delete(%s) failed: %v", taskA, err)
+	}
+	if backend.WorkerCount() != 0 {
+		t.Fatalf("Delete left %d tracked tasks", backend.WorkerCount())
+	}
+	for _, gone := range []string{deletedWorker, deletedProxy} {
+		resp, derr := backend.dockerDo(ctx, "GET", "/containers/"+gone+"/json", nil)
+		if derr != nil {
+			t.Fatalf("inspect container %s after Delete: %v", gone, derr)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 404 {
+			t.Fatalf("container %s survived Delete: HTTP %d", gone, resp.StatusCode)
+		}
+	}
+	nresp, derr := backend.dockerDo(ctx, "GET", "/networks/artex-test-task-"+taskA, nil)
+	if derr != nil {
+		t.Fatalf("inspect task network after Delete: %v", derr)
+	}
+	nresp.Body.Close()
+	if nresp.StatusCode != 404 {
+		t.Fatalf("task network survived Delete: HTTP %d", nresp.StatusCode)
 	}
 	if raw, err := os.ReadFile(filepath.Join(wsRoot, taskA, "a.txt")); err != nil || strings.TrimSpace(string(raw)) != "TASK_A_DATA" {
 		t.Fatalf("task evidence missing after Delete: raw=%q err=%v", raw, err)
 	}
 	if raw, err := os.ReadFile(auditLogPath); err != nil || len(raw) == 0 {
 		t.Fatalf("proxy audit log missing after Delete: err=%v", err)
+	}
+
+	// 6) A following exec rebuilds worker, proxy and task network from scratch
+	//    with the current config. A reusable half-removed entry would make the
+	//    runner keep a stale worker (that is how a new HostConfig.Dns failed to
+	//    apply after a runner upgrade).
+	rebuildRes, err := backend.Exec(ctx, taskA, ExecRequest{
+		Argv:         []string{"bash", "-c", "cat /workspace/a.txt && grep -v '^#' /etc/resolv.conf"},
+		Workdir:      "/workspace",
+		TimeoutMS:    15000,
+		ScopeDomains: []string{"example.com"},
+	})
+	if err != nil {
+		t.Fatalf("exec after Delete failed to rebuild the task: %v", err)
+	}
+	if !strings.Contains(rebuildRes.Stdout, "TASK_A_DATA") {
+		t.Fatalf("workspace lost across Delete + rebuild: %s (stderr: %s)", rebuildRes.Stdout, rebuildRes.Stderr)
+	}
+	backend.mu.Lock()
+	rebuilt := backend.tasks[taskA]
+	backend.mu.Unlock()
+	if rebuilt == nil || rebuilt.workerID == "" || rebuilt.proxyID == "" || rebuilt.netName == "" {
+		t.Fatalf("exec after Delete did not rebuild worker, proxy and network: %+v", rebuilt)
+	}
+	if rebuilt.workerID == deletedWorker || rebuilt.proxyID == deletedProxy {
+		t.Fatalf("exec after Delete reused a removed container: worker=%q proxy=%q", rebuilt.workerID, rebuilt.proxyID)
+	}
+	if !strings.Contains(rebuildRes.Stdout, rebuilt.dnsAddr) {
+		t.Fatalf("rebuilt worker resolver does not point at the new egress proxy %q:\n%s", rebuilt.dnsAddr, rebuildRes.Stdout)
 	}
 }
