@@ -25,6 +25,40 @@ from disposable per-task **worker** containers (`artex-worker:local`).
    and IPv6 unless explicitly in `ARTEX_SCOPE_CIDRS`) on both HTTP/HTTPS CONNECT
    (`:3128`) and SOCKS5 (`:1080`) with DNS pinning (no rebinding window). Logs
    one JSON line per connection to `/app/data/egress-audit/<id>/egress.jsonl` and stdout.
+   The allowlist is reloaded in place from `/app/data/egress-audit/<id>/scope.json`
+   (see **Live scope reload** below), so an operator approval reaches a running
+   task without recreating the proxy or restarting the task's worker.
+
+### Live scope reload
+
+The runner writes the task's effective scope to
+`/app/data/egress-audit/<id>/scope.json` at `ensureTask` and again on every scope
+change:
+
+```json
+{"task_id":"<id>","domains":["example.com"],"cidrs":["203.0.113.7/32"],"updated":"..."}
+```
+
+`artex-egress-<id>` mounts that directory at `/audit` (the same mount that holds
+`egress.jsonl`) and re-reads `scope.json` every
+`ARTEX_SCOPE_RELOAD_MS` (default 2000 ms, `ARTEX_SCOPE_FILE` overrides the path).
+A reload swaps the `sandbox.EgressPolicy` behind a mutex both the CONNECT and the
+SOCKS5 handler take, so the change takes effect on the next connection with no
+container recreate and no lost task context.
+
+- `ARTEX_SCOPE_DOMAINS` / `ARTEX_SCOPE_CIDRS` remain the **initial** scope, so a
+  container created before this file existed behaves exactly as before.
+- Default-deny is unchanged: a reload can adopt exactly the approved entries and
+  never widens past them.
+- A missing, empty, foreign (wrong `task_id`) or invalid file (bad JSON, object
+  with neither `domains` nor `cidrs`, unparseable CIDR) leaves the policy in
+  force; it is never read as "no scope". An explicitly empty `domains`/`cidrs`
+  pair is a real scope and denies everything (that is how an approval is
+  removed).
+- The file lives in the proxy-only audit directory, which is never mounted into
+  the worker: a worker-writable scope file would let a sandboxed task grant
+  itself egress. If the file cannot be written, the runner falls back to the old
+  behaviour and recreates the proxy so the new scope still reaches it.
 
 ## Running with the sandbox
 

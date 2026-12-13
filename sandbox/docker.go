@@ -447,8 +447,13 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 	proxyName := "artex-egress-" + taskID
 	workerName := "artex-worker-" + taskID
 	sh := scopeFingerprint(scopeDomains, scopeCIDRs)
+	var scopeFileErr error
 
-	if tc != nil && tc.scopeHash == sh {
+	// Healthy reusable container pair? Decided here but the early return is
+	// deferred until the scope file is written, because an unwritable file is
+	// the one case that still needs a proxy recreate.
+	reuse := false
+	if tc != nil {
 		proxyOK := tc.proxyID != "" && b.startContainer(ctx, tc.proxyID) == nil
 		if !proxyOK && tc.proxyID != "" {
 			b.removeContainer(ctx, tc.proxyID)
@@ -459,9 +464,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 			b.removeContainer(ctx, tc.workerID)
 			tc.workerID = ""
 		}
-		if proxyOK && workerOK {
-			return tc, nil
-		}
+		reuse = proxyOK && workerOK
 	}
 
 	// Prepare per-task workspace directory (owned by 10001:10001 when running as root)
@@ -479,6 +482,35 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		_ = os.Chown(localAudit, WorkerUID, WorkerGID)
 	}
 
+	// Persist the task's effective scope for the egress proxy. The file (not the
+	// container environment) carries every scope change after creation, so an
+	// approval reaches a running task without recreating its proxy and dropping
+	// the task's in-flight tool context. It lives in the proxy-only audit
+	// directory, which the worker cannot write: a worker-writable scope file
+	// would let the sandbox grant itself egress.
+	scopePath := filepath.Join(localAudit, ScopeFileName)
+	if err := WriteScopeFile(scopePath, taskID, scopeDomains, scopeCIDRs); err != nil {
+		log.Printf("[runner] task %s: write scope file %s: %v (falling back to proxy recreate on scope change)", taskID, scopePath, err)
+		scopeFileErr = err
+	}
+
+	if reuse {
+		if scopeFileErr == nil {
+			// The scope file is authoritative and the proxy reloads it in place,
+			// so a scope change costs no container recreate and the task keeps
+			// its in-flight tool context. scopeHash tracks the scope the proxy is
+			// currently enforcing (environment or file).
+			tc.scopeHash = sh
+			return tc, nil
+		}
+		if tc.scopeHash == sh {
+			return tc, nil
+		}
+		// Unwritable scope file: replace the proxy so the new scope reaches it.
+		b.removeContainer(ctx, tc.proxyID)
+		tc.proxyID = ""
+	}
+
 	// Ensure per-task internal network (no direct egress) and shared egress-net for the proxy.
 	if err := b.ensureNetwork(ctx, netName, true, taskID); err != nil {
 		return nil, err
@@ -487,8 +519,9 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		return nil, err
 	}
 
-	// Recreate proxy if missing or scope changed.
-	if tc == nil || tc.proxyID == "" || tc.scopeHash != sh {
+	// Recreate the proxy only when it is gone or when a scope change could not be
+	// delivered through the scope file.
+	if tc == nil || tc.proxyID == "" {
 		b.removeContainer(ctx, proxyName)
 		proxySpec := map[string]any{
 			"Image": b.cfg.ProxyImage,
