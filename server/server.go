@@ -878,6 +878,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/workspace/upload", s.wsUpload)
 	mux.HandleFunc("GET /api/tasks/{id}/scope", s.taskScopeList)
 	mux.HandleFunc("POST /api/tasks/{id}/scope", s.taskScopeAdd)
+	mux.HandleFunc("POST /api/tasks/{id}/scope/{sid}/approve", s.taskScopeApprove)
 	mux.HandleFunc("DELETE /api/tasks/{id}/scope/{sid}", s.taskScopeDelete)
 	mux.HandleFunc("GET /api/tasks/{id}/goals", s.listGoals)                       // goal management: list all goals of this task
 	mux.HandleFunc("POST /api/tasks/{id}/goals", s.addGoal)                        // goal management: human-added goal (revives the task)
@@ -2346,6 +2347,42 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 	ts, err := as.AddOperatorScope(taskID, body.Kind, body.Value, body.Reason)
 	if err != nil {
 		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, 200, ts)
+}
+
+// taskScopeApprove promotes one agent-proposed scope row to operator-approved, so
+// a proposal the agent made during the task becomes effective without the operator
+// retyping the same value. Unknown sid → 404; a row owned by another task → 400
+// (it exists, so it is not "not found", and the request is aimed at the wrong task).
+func (s *Server) taskScopeApprove(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	as := s.m.Assets()
+	if as == nil {
+		writeErr(w, 503, "asset store not enabled")
+		return
+	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	scopeID, err := strconv.ParseInt(r.PathValue("sid"), 10, 64)
+	if err != nil {
+		writeErr(w, 400, "invalid scope id")
+		return
+	}
+	ts, err := as.ApproveTaskScope(taskID, scopeID)
+	switch {
+	case errors.Is(err, db.ErrScopeRowNotFound):
+		writeErr(w, 404, err.Error())
+		return
+	case errors.Is(err, db.ErrScopeRowForeignTask):
+		writeErr(w, 400, err.Error())
+		return
+	case err != nil:
+		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, ts)

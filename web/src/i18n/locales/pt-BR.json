@@ -2792,5 +2792,8 @@
   "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.": "The shared browser starts when an agent first uses a browser tool. Start it now to sign in to the target before a task runs.",
   "Start browser": "Start browser",
   "Click and type in the view. Agent browser tools are paused until you press Hand back.": "Click and type in the view. Agent browser tools are paused until you press Hand back.",
-  "Clicking or typing in the view takes control from the agent.": "Clicking or typing in the view takes control from the agent."
+  "Clicking or typing in the view takes control from the agent.": "Clicking or typing in the view takes control from the agent.",
+  "Approve": "Aprovar",
+  "Approve all pending ({count})": "Aprovar todos os pendentes ({count})",
+  "Failed to approve": "Falha ao aprovar"
 }

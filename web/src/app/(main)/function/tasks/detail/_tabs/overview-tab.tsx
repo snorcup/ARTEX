@@ -313,6 +313,43 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  // An agent/auto proposal is coverage-only until an operator approves it: the
+  // backend only counts approved_by_operator=true rows in the effective scope, so
+  // without this action a proposal the agent makes mid-task can never take effect.
+  const isPendingScope = (row: TaskScopeRow) => row.task_id.toString() === taskId && !row.approved_by_operator;
+  const pendingScope = scope.filter(isPendingScope);
+
+  const approveScope = async (row: TaskScopeRow) => {
+    if (scopeBusy) return;
+    setScopeBusy(true);
+    setScopeErr("");
+    try {
+      await api.approveTaskScope(taskId, row.id);
+      await loadScope();
+    } catch (e) {
+      setScopeErr(e instanceof Error ? e.message : t("Failed to approve"));
+    } finally {
+      setScopeBusy(false);
+    }
+  };
+
+  const approveAllScope = async () => {
+    const pending = scope.filter(isPendingScope);
+    if (!pending.length || scopeBusy) return;
+    setScopeBusy(true);
+    setScopeErr("");
+    try {
+      for (const row of pending) {
+        await api.approveTaskScope(taskId, row.id);
+      }
+    } catch (e) {
+      setScopeErr(e instanceof Error ? e.message : t("Failed to approve"));
+    } finally {
+      await loadScope();
+      setScopeBusy(false);
+    }
+  };
+
   const markRerun = (key: string, on: boolean) =>
     setRerunning((prev) => {
       const next = new Set(prev);
@@ -849,6 +886,18 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             <span className="text-muted-foreground text-xs font-normal">
               {t("(coverage scope, not enforced, {count} in total)", { count: scope.length })}
             </span>
+            {pendingScope.length > 0 && (
+              <Button
+                size="sm"
+                variant="outline"
+                className="ml-auto h-6 px-2 text-xs"
+                disabled={scopeBusy}
+                onClick={() => void approveAllScope()}
+              >
+                <CheckIcon className="size-3.5 text-emerald-600" />
+                {t("Approve all pending ({count})", { count: pendingScope.length })}
+              </Button>
+            )}
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
@@ -907,15 +956,28 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                   </span>
                   <span className="min-w-0 flex-1 truncate font-mono text-xs">{scopeValue(row)}</span>
                   <span className="text-muted-foreground shrink-0 text-xs">{SCOPE_SOURCE_LABELS[row.source]}</span>
+                  {isPendingScope(row) && (
+                    <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-xs text-amber-600">
+                      {t("Pending")}
+                    </span>
+                  )}
                   {row.task_id.toString() === taskId ? (
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      className="h-6 shrink-0 px-1.5"
-                      onClick={() => void removeScope(row)}
-                    >
-                      <Trash2Icon className="size-3.5 text-red-500" />
-                    </Button>
+                    <div className="flex shrink-0 items-center gap-1">
+                      {!row.approved_by_operator && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-6 px-1.5 text-xs"
+                          disabled={scopeBusy}
+                          onClick={() => void approveScope(row)}
+                        >
+                          <CheckIcon className="size-3.5 text-emerald-600" /> {t("Approve")}
+                        </Button>
+                      )}
+                      <Button size="sm" variant="ghost" className="h-6 px-1.5" onClick={() => void removeScope(row)}>
+                        <Trash2Icon className="size-3.5 text-red-500" />
+                      </Button>
+                    </div>
                   ) : (
                     <span className="text-muted-foreground shrink-0 text-xs">{t("Inherited")}</span>
                   )}

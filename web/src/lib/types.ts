@@ -373,6 +373,10 @@ export interface TaskScopeRow {
   value?: string;
   source: "auto" | "agent" | "manual";
   reason?: string;
+  // Coverage-only rows (agent/auto proposals the operator has not approved) stay
+  // visible but do not count toward the effective scope until approved.
+  expanded?: boolean;
+  approved_by_operator?: boolean;
 }
 
 export type CompanyScopeKind = "domain" | "ip" | "cidr" | "icp" | "keyword";
