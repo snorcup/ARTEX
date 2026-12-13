@@ -161,40 +161,52 @@ func TestKillUsesFreshContextAfterCancellation(t *testing.T) {
 	}
 }
 
-// TestDeleteKeepsStateWhenProxyRemovalFails: Delete must unpublish only after
-// every resource is proven stopped or absent, and must keep the identifiers a
-// retry needs.
-func TestDeleteKeepsStateWhenProxyRemovalFails(t *testing.T) {
+// TestDeleteUnpublishesWhenProxyRemovalFails: the failure still surfaces, but a
+// partial delete must not leave a half-populated entry: a stale entry with a live
+// worker and no proxy makes the next exec reuse that worker instead of rebuilding
+// it. Drop the entry, keep the workspace, and report the error.
+func TestDeleteUnpublishesWhenProxyRemovalFails(t *testing.T) {
 	f := &fakeDocker{deleteCode: map[string]int{"proxy-1": http.StatusInternalServerError}}
 	b := newFakeDockerBackend(t, f)
-	tc := seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
+	seedTask(b, "t1", "worker-1", "proxy-1", "artex-task-t1")
 
 	if err := b.Delete(context.Background(), "t1"); err == nil {
 		t.Fatal("Delete reported success although the proxy container could not be removed")
 	}
-	if b.tasks["t1"] != tc {
-		t.Fatal("Delete unpublished the task after a failed proxy removal")
-	}
-	if tc.proxyID != "proxy-1" {
-		t.Fatalf("Delete cleared proxyID after a failed removal: %q", tc.proxyID)
+	if _, ok := b.tasks["t1"]; ok {
+		t.Fatal("Delete kept a half-deleted task entry after a failed proxy removal")
 	}
 	if !f.seen("DELETE /containers/proxy-1") {
 		t.Fatal("Delete never attempted the proxy removal")
 	}
-	// The kill sequence must run before the proxy delete.
+	if !f.seen("DELETE /containers/worker-1") {
+		t.Fatal("Delete never attempted the worker container removal")
+	}
+	// The kill sequence must run before the proxy delete, and the worker
+	// container must go before the network, or Docker refuses the network.
 	f.mu.Lock()
-	killIdx, proxyIdx := -1, -1
+	killIdx, workerIdx, proxyIdx, netIdx := -1, -1, -1, -1
 	for i, c := range f.calls {
-		if strings.HasPrefix(c, "POST /containers/worker-1/exec") {
+		switch {
+		case strings.HasPrefix(c, "POST /containers/worker-1/exec"):
 			killIdx = i
-		}
-		if c == "DELETE /containers/proxy-1" {
+		case c == "DELETE /containers/worker-1":
+			workerIdx = i
+		case c == "DELETE /containers/proxy-1":
 			proxyIdx = i
+		case strings.HasPrefix(c, "DELETE /networks/"):
+			netIdx = i
 		}
 	}
 	f.mu.Unlock()
 	if killIdx == -1 || proxyIdx == -1 || killIdx > proxyIdx {
 		t.Fatalf("Delete did not kill the worker before removing the proxy: %v", f.calls)
+	}
+	if workerIdx == -1 || proxyIdx == -1 || workerIdx > proxyIdx {
+		t.Fatalf("Delete did not remove the worker container before the proxy: %v", f.calls)
+	}
+	if netIdx == -1 || workerIdx > netIdx {
+		t.Fatalf("Delete did not remove the worker container before the network: %v", f.calls)
 	}
 }
 

@@ -901,11 +901,22 @@ func (b *DockerBackend) killWorkerByProcScan(ctx context.Context, workerID strin
 	return nil
 }
 
-// Delete kills and removes the task's worker container, egress proxy container, and
-// per-task internal network, while preserving /app/data/tasks/<id> on disk.
-// The task stays in the in-memory map until every resource is proven stopped or
-// absent: a failed cleanup must remain visible and retryable instead of leaving
-// a worker or proxy running while the control plane forgets its identifiers.
+// Delete kills the task's processes, then removes its worker container, egress
+// proxy container and per-task internal network, while preserving
+// /app/data/tasks/<id> on disk (the workspace is evidence, never cleanup's).
+//
+// The worker container is removed before the network: Docker refuses to delete
+// a network while any endpoint is attached (HTTP 403 "network ... has active
+// endpoints"), so the order decides whether the network can go at all. A
+// process-only Kill leaves the container running, attached, and the network
+// undeletable.
+//
+// Whatever the outcome, the task is dropped from the in-memory map. A partially
+// removed entry is worse than no entry: it can carry a live worker with a stale
+// config (no proxy) into the next Exec, which then reuses that worker instead of
+// rebuilding it. An absent entry makes the next Exec rebuild worker, proxy and
+// network from the current config, and ensureTask force-removes any leftover
+// container by name first. Failures are still returned so the caller sees them.
 func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 	b.mu.Lock()
 	tc := b.tasks[taskID]
@@ -920,11 +931,19 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 	cctx, cancel := cleanupContext(ctx)
 	defer cancel()
 
-	if err := b.killCaptured(cctx, tc); err != nil {
-		return fmt.Errorf("delete task %s: %w", taskID, err)
-	}
-
 	var errs []error
+	if err := b.killCaptured(cctx, tc); err != nil {
+		errs = append(errs, err)
+	}
+	// Remove the worker container even when the kill reported success: killing
+	// its processes leaves the container itself running and attached, which is
+	// what blocks the network delete below.
+	workerID := tc.workerID
+	if err := b.removeContainer(cctx, workerID); err != nil {
+		errs = append(errs, err)
+	} else if workerID != "" {
+		b.clearWorkerID(tc, workerID)
+	}
 	if err := b.removeContainer(cctx, tc.proxyID); err != nil {
 		errs = append(errs, err)
 	} else {
@@ -935,15 +954,16 @@ func (b *DockerBackend) Delete(ctx context.Context, taskID string) error {
 	} else {
 		tc.netName = ""
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("delete task %s: %w", taskID, errors.Join(errs...))
-	}
 
 	b.mu.Lock()
 	if b.tasks[taskID] == tc {
 		delete(b.tasks, taskID)
 	}
 	b.mu.Unlock()
+
+	if len(errs) > 0 {
+		return fmt.Errorf("delete task %s: %w", taskID, errors.Join(errs...))
+	}
 	return nil
 }
 
