@@ -524,6 +524,8 @@ export const api = {
   // Manually add one test scope row (kind=company/root_domain/subdomain/ip/cidr).
   addTaskScope: (id: string, kind: string, value: string, reason?: string) =>
     post<TaskScopeRow>(`/tasks/${id}/scope`, { kind, value, reason }),
+  // Approve one agent-proposed scope row (makes it effective: approved_by_operator=true).
+  approveTaskScope: (id: string, scopeId: number) => post<TaskScopeRow>(`/tasks/${id}/scope/${scopeId}/approve`),
   // Delete one test scope row of this task.
   deleteTaskScope: (id: string, scopeId: number) => del<{ ok: boolean }>(`/tasks/${id}/scope/${scopeId}`),
   // Intents / facts / findings of an asset within this task (for the coverage graph node drawer).

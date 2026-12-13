@@ -91,12 +91,20 @@ ON CONFLICT DO NOTHING`
 	if ts.ApprovedByOperator {
 		// Operator-only path may promote an existing unapproved coverage row to
 		// approved_by_operator=true (and clear expanded). Agent/auto paths never
-		// enter this branch and always use ON CONFLICT DO NOTHING with false.
+		// enter this branch. An agent row that the suffix rule auto-approves keeps
+		// its own source, so provenance still reads 'agent'.
 		query = `
 INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
 VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
 ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
 DO UPDATE SET approved_by_operator = TRUE, source = 'manual', expanded = FALSE`
+		if src == "agent" {
+			query = `
+INSERT INTO task_scope(task_id, kind, company_id, domain, net, value, source, reason, expanded, approved_by_operator)
+VALUES ($1,$2,$3,$4,$5::cidr,$6,$7,NULLIF($8,''),false,true)
+ON CONFLICT (task_id, kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(company_id,0), COALESCE(value,''))
+DO UPDATE SET approved_by_operator = TRUE, expanded = FALSE`
+		}
 	}
 	var (
 		result sql.Result
@@ -259,6 +267,16 @@ func (s *AssetStore) addScopeInternal(taskID int64, kind, value, reason, source 
 			expanded = true
 		}
 		ts.Expanded = expanded
+		// A proposed row already covered by an operator-approved root needs no
+		// second decision: EgressPolicy.domainAllowed already matches a subdomain
+		// by suffix, so the grant the operator gave covers it. Approve it on write
+		// and keep source='agent' (provenance), instead of minting a row per
+		// subdomain and asking again. Only this task's own approved rows count;
+		// an inherited row from a source task is not an operator grant to this task.
+		if covered, cerr := s.coveredByApprovedRoot(taskID, ts); cerr == nil && covered {
+			ts.ApprovedByOperator = true
+			ts.Expanded = false
+		}
 	}
 	if err := s.upsertTaskScope(ts); err != nil {
 		return ts, err
@@ -380,6 +398,105 @@ func (s *AssetStore) DeleteTaskScope(taskID, scopeID int64) (bool, error) {
 		return false, err
 	}
 	return true, nil
+}
+
+// ErrScopeRowNotFound reports a scope row id that does not exist at all.
+var ErrScopeRowNotFound = errors.New("scope row not found")
+
+// ErrScopeRowForeignTask reports a scope row that exists but belongs to a
+// different task than the one named in the request.
+var ErrScopeRowForeignTask = errors.New("scope row belongs to another task")
+
+// coveredByApprovedRoot reports whether cand is already covered by one of this
+// task's own operator-approved root_domain/subdomain rows (same suffix match that
+// EgressPolicy.domainAllowed and scopeRowCovers use). Inherited rows are excluded
+// on purpose: a source task's grant is not an operator grant to this task.
+func (s *AssetStore) coveredByApprovedRoot(taskID int64, cand TaskScope) (bool, error) {
+	if cand.Kind != "root_domain" && cand.Kind != "subdomain" || cand.Domain == "" {
+		return false, nil
+	}
+	existing, err := s.ListTaskScope(taskID)
+	if err != nil {
+		return false, err
+	}
+	for _, r := range existing {
+		if !r.ApprovedByOperator || r.Expanded {
+			continue
+		}
+		if r.Kind != "root_domain" && r.Kind != "subdomain" {
+			continue
+		}
+		if scopeRowCovers(r, cand) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// ApproveTaskScope promotes one agent-proposed scope row to an operator-approved
+// row: approved_by_operator=true, expanded=false, and source='manual' unless the
+// row was already approved (then its source is kept, so re-approving an
+// auto-approved agent row does not relabel it). This is what makes a proposal
+// effective: the sandbox egress read and the scoped asset reads both filter on
+// approved_by_operator=true AND expanded=false. Idempotent. Approving a company
+// row freezes its egress snapshot, exactly like AddOperatorScope, because the
+// sandbox proxy reads that snapshot rather than the live company_scope.
+//
+// Returns ErrScopeRowNotFound for an unknown id and ErrScopeRowForeignTask when
+// the row belongs to another task.
+func (s *AssetStore) ApproveTaskScope(taskID, scopeID int64) (TaskScope, error) {
+	if taskID <= 0 || scopeID <= 0 {
+		return TaskScope{}, ErrScopeRowNotFound
+	}
+	var ownerID, companyID int64
+	var kind string
+	var companyNull sql.NullInt64
+	err := s.db.QueryRow(`SELECT task_id, kind, company_id FROM task_scope WHERE id=$1`, scopeID).
+		Scan(&ownerID, &kind, &companyNull)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TaskScope{}, ErrScopeRowNotFound
+	}
+	if err != nil {
+		return TaskScope{}, err
+	}
+	if ownerID != taskID {
+		return TaskScope{}, ErrScopeRowForeignTask
+	}
+	if companyNull.Valid {
+		companyID = companyNull.Int64
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return TaskScope{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// SET expressions read the OLD row, so the CASE preserves the source of a row
+	// that was already approved and rewrites an agent/auto row to 'manual'.
+	if _, err := tx.Exec(`
+UPDATE task_scope
+SET approved_by_operator = TRUE, expanded = FALSE,
+    source = CASE WHEN approved_by_operator THEN source ELSE 'manual' END
+WHERE id=$1 AND task_id=$2`, scopeID, taskID); err != nil {
+		return TaskScope{}, err
+	}
+	if kind == "company" && companyID > 0 {
+		if err := snapshotCompanyEgress(tx, taskID, []int64{companyID}); err != nil {
+			return TaskScope{}, fmt.Errorf("record company egress snapshot: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return TaskScope{}, err
+	}
+	rows, err := s.ListTaskScope(taskID)
+	if err != nil {
+		return TaskScope{}, err
+	}
+	for _, r := range rows {
+		if r.ID == scopeID {
+			return r, nil
+		}
+	}
+	return TaskScope{}, ErrScopeRowNotFound
 }
 
 // ListTaskScope returns all scope rows for a task.
