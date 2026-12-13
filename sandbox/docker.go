@@ -40,6 +40,10 @@ type taskContainers struct {
 	proxyID   string
 	netName   string
 	scopeHash string
+	// dnsAddr is the egress proxy's address on the task network, as configured
+	// in the worker's resolver. A change means the worker must be recreated so
+	// its /etc/resolv.conf points at the live proxy.
+	dnsAddr string
 	// cleanupMu serializes Kill and Delete for this task. A pause racing a
 	// delete must not interleave two cleanup sequences over the same IDs.
 	cleanupMu sync.Mutex
@@ -325,6 +329,37 @@ func (b *DockerBackend) startContainer(ctx context.Context, id string) error {
 	return nil
 }
 
+// containerNetworkIP returns a container's IPv4 address on netName, or "" when
+// the container has no endpoint on that network. Docker's HostConfig.Dns takes
+// bare addresses, so the worker's resolver needs this one.
+func (b *DockerBackend) containerNetworkIP(ctx context.Context, id, netName string) string {
+	if id == "" || netName == "" {
+		return ""
+	}
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil)
+	if err != nil {
+		log.Printf("[runner] inspect container %s for network %s: %v", id, netName, err)
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		log.Printf("[runner] inspect container %s for network %s: HTTP %d", id, netName, resp.StatusCode)
+		return ""
+	}
+	var info struct {
+		NetworkSettings struct {
+			Networks map[string]struct {
+				IPAddress string `json:"IPAddress"`
+			} `json:"Networks"`
+		} `json:"NetworkSettings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		log.Printf("[runner] decode container %s networks: %v", id, err)
+		return ""
+	}
+	return strings.TrimSpace(info.NetworkSettings.Networks[netName].IPAddress)
+}
+
 func (b *DockerBackend) createContainer(ctx context.Context, name string, spec map[string]any) (string, error) {
 	resp, err := b.dockerDo(ctx, http.MethodPost, "/containers/create?name="+url.QueryEscape(name), spec)
 	if err != nil {
@@ -532,6 +567,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				"ARTEX_SCOPE_CIDRS=" + strings.Join(scopeCIDRs, ","),
 				fmt.Sprintf("ARTEX_PROXY_PORT=%d", DefaultProxyPort),
 				fmt.Sprintf("ARTEX_SOCKS_PORT=%d", DefaultSocksPort),
+				fmt.Sprintf("ARTEX_DNS_PORT=%d", DefaultDNSPort),
 				"ARTEX_EGRESS_LOG_PATH=/audit/egress.jsonl",
 			},
 			"Labels": map[string]string{
@@ -569,11 +605,47 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 		tc.scopeHash = sh
 	}
 
+	// The worker sits only on the internal task network, which has no upstream
+	// resolver, so name-based tools fail there even for in-scope domains. Point
+	// the worker's resolver at the egress proxy's task-network address: the proxy
+	// answers :53 for exactly the names its policy allows. Docker's
+	// HostConfig.Dns takes bare addresses, hence the inspect.
+	dnsAddr := b.containerNetworkIP(ctx, tc.proxyID, netName)
+	if dnsAddr == "" {
+		log.Printf("[runner] task %s: egress proxy has no address on %s; worker resolver unset", taskID, netName)
+	} else if tc.workerID != "" && tc.dnsAddr != dnsAddr {
+		log.Printf("[runner] task %s: worker resolver address moved %q -> %q; recreating worker", taskID, tc.dnsAddr, dnsAddr)
+		stale := tc.workerID
+		if err := b.removeContainer(ctx, stale); err != nil {
+			return nil, err
+		}
+		b.removeContainer(ctx, workerName)
+		b.clearWorkerID(tc, stale)
+		tc.dnsAddr = ""
+	}
+
 	// Create worker container strictly matching CONTRACT.md §4.
 	if tc.workerID == "" {
 		b.removeContainer(ctx, workerName)
 		proxyURL := fmt.Sprintf("http://%s:%d", proxyName, DefaultProxyPort)
 		socksURL := fmt.Sprintf("socks5h://%s:%d", proxyName, DefaultSocksPort)
+		workerHostCfg := map[string]any{
+			"ReadonlyRootfs": true,
+			"CapDrop":        []string{"ALL"},
+			"SecurityOpt":    []string{"no-new-privileges:true"},
+			"PidsLimit":      int64(512),
+			"Memory":         int64(2 << 30),
+			"NanoCpus":       int64(2_000_000_000),
+			"Tmpfs": map[string]string{
+				"/tmp":       "rw,noexec,nosuid,size=512m",
+				"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
+			},
+			"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
+			"NetworkMode": netName,
+		}
+		if dnsAddr != "" {
+			workerHostCfg["Dns"] = []string{dnsAddr}
+		}
 		workerSpec := map[string]any{
 			"Image":      b.cfg.WorkerImage,
 			"Cmd":        []string{"/usr/local/bin/artex-exec-wrap", "--init"},
@@ -598,20 +670,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
 			},
-			"HostConfig": map[string]any{
-				"ReadonlyRootfs": true,
-				"CapDrop":        []string{"ALL"},
-				"SecurityOpt":    []string{"no-new-privileges:true"},
-				"PidsLimit":      int64(512),
-				"Memory":         int64(2 << 30),
-				"NanoCpus":       int64(2_000_000_000),
-				"Tmpfs": map[string]string{
-					"/tmp":       "rw,noexec,nosuid,size=512m",
-					"/home/exec": fmt.Sprintf("rw,nosuid,size=128m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
-				},
-				"Binds":       []string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
-				"NetworkMode": netName,
-			},
+			"HostConfig": workerHostCfg,
 		}
 		wid, err := b.createContainer(ctx, workerName, workerSpec)
 		if err != nil {
@@ -622,6 +681,7 @@ func (b *DockerBackend) ensureTask(ctx context.Context, taskID string, scopeDoma
 			return nil, err
 		}
 		tc.workerID = wid
+		tc.dnsAddr = dnsAddr
 	}
 
 	b.mu.Lock()

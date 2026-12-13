@@ -127,6 +127,41 @@ func TestDockerSandboxE2EContainment(t *testing.T) {
 		t.Fatalf("worker bypassed proxy via direct IP: %s", netRes.Stdout)
 	}
 
+	// 2c) The worker resolver is the egress proxy: a name the scope allows
+	//     resolves inside the worker through dig and getent, an out-of-scope
+	//     name does not. Passing ScopeDomains recreates the proxy with the new
+	//     scope, and the runner re-points (or recreates) the worker's resolver.
+	dnsRes, err := backend.Exec(ctx, taskA, ExecRequest{
+		Argv: []string{"bash", "-c", `
+			echo "RESOLV=$(grep -v '^#' /etc/resolv.conf | tr '\n' ' ')"
+			echo "DNS_IN=$(dig +short example.com A | head -1)"
+			echo "DNS_OUT=$(dig +short www.google.com A | head -1)"
+			if getent hosts example.com >/dev/null 2>&1; then echo "GETENT_IN=OK"; else echo "GETENT_IN=FAIL"; fi
+			if getent hosts www.google.com >/dev/null 2>&1; then echo "GETENT_OUT=OK"; else echo "GETENT_OUT=FAIL"; fi
+		`},
+		Workdir:      "/workspace",
+		TimeoutMS:    30000,
+		ScopeDomains: []string{"example.com"},
+	})
+	if err != nil {
+		t.Fatalf("exec worker DNS check failed: %v", err)
+	}
+	t.Logf("worker DNS check stdout:\n%s", dnsRes.Stdout)
+	dnsIn := ""
+	for _, line := range strings.Split(dnsRes.Stdout, "\n") {
+		if strings.HasPrefix(line, "DNS_IN=") {
+			dnsIn = strings.TrimSpace(strings.TrimPrefix(line, "DNS_IN="))
+		}
+	}
+	if dnsIn == "" || !strings.Contains(dnsIn, ".") {
+		t.Fatalf("in-scope name did not resolve inside the worker: %s (stderr: %s)", dnsRes.Stdout, dnsRes.Stderr)
+	}
+	for _, want := range []string{"DNS_OUT=\n", "GETENT_IN=OK", "GETENT_OUT=FAIL"} {
+		if !strings.Contains(dnsRes.Stdout, want) {
+			t.Fatalf("missing worker DNS assertion %q in stdout:\n%s\nstderr:\n%s", want, dnsRes.Stdout, dnsRes.Stderr)
+		}
+	}
+
 	// 2b) Tamper-proof audit log: proxy writes to proxy-only /audit/egress.jsonl,
 	//     and worker cannot see, truncate, or forge it.
 	auditLogPath := filepath.Join(taskAAuditDir, "egress.jsonl")
