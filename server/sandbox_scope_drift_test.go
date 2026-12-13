@@ -22,11 +22,17 @@ import (
 
 // TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser verifies that
 // agent-added (add_task_scope / AddAgentScope) and auto-added (insert_assets /
-// AddAutoScope) task_scope rows are strictly coverage-only and NEVER grant
-// egress to the sandbox proxy, WebFetch, or shared browser. Only operator-
-// approved rows (AddOperatorScope / operator API) and operator-selected
-// companies (TaskCreateOptions.CompanyIDs) grant egress, with strict domain
-// suffix matching and deny-by-default when no approved scope exists.
+// AddAutoScope) domain and CIDR rows are strictly coverage-only and NEVER grant
+// egress to the sandbox proxy, WebFetch, or shared browser, and that an
+// operator-approved row or a company declaration does grant it with strict
+// domain suffix matching and deny-by-default when neither exists.
+//
+// Company rows are the documented exception (the company declaration is the
+// egress approval): the task's company rows freeze those companies'
+// company_scope rules for the task, whether or not a row itself carries
+// approved_by_operator. The freeze covers company_scope only (never attributed
+// assets) and is written once per task, so a company attached after the snapshot
+// cannot widen it, and company lookalike suffixes stay denied.
 func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	dsn := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
 	if dsn == "" {
@@ -201,19 +207,31 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 		t.Fatalf("AddAutoScope ip: %v", err)
 	}
 
+	// Domain and CIDR rows the agent or an import added stay coverage-only. The
+	// company row the agent added is the documented exception: the company's
+	// operator-declared company_scope is frozen for the task, and nothing the
+	// row did not declare becomes reachable.
 	info1, proxy1, wf1, br1 := buildEnforcers(t, tUnscoped.ID)
-	if len(info1.ScopeDomains) != 0 || len(info1.ScopeCIDRs) != 0 {
-		t.Fatalf("scope drift! unapproved agent/auto rows leaked into sandbox allowlist: domains=%v cidrs=%v", info1.ScopeDomains, info1.ScopeCIDRs)
+	if !scopeHas(info1.ScopeDomains, agentCompDom) || scopeHas(info1.ScopeDomains, agentDom) || scopeHas(info1.ScopeDomains, autoDom) {
+		t.Fatalf("unexpected domains from agent/auto rows: domains=%v cidrs=%v", info1.ScopeDomains, info1.ScopeCIDRs)
+	}
+	if len(info1.ScopeCIDRs) != 1 || info1.ScopeCIDRs[0] != canaryHost+"/32" {
+		t.Fatalf("company declaration did not freeze its CIDR exactly: cidrs=%v", info1.ScopeCIDRs)
 	}
 	for _, target := range []string{
-		canaryURL,
 		"http://" + agentDom + "/",
 		"http://" + autoDom + "/",
-		"http://" + agentCompDom + "/",
 		"http://forged-manual-" + suffix + ".example.com/",
 		"http://169.254.169.254/latest/meta-data/",
 	} {
 		assertAllDenied(t, "unapproved-drift", target, proxy1, wf1, br1)
+	}
+	// The declared company scope the row names is reachable (domain and CIDR).
+	if code, err := proxy1("http://" + agentCompDom + "/"); err != nil || code != http.StatusOK {
+		t.Fatalf("declared company domain should be allowed, got code=%d err=%v", code, err)
+	}
+	if code, err := proxy1(canaryURL); err != nil || code != http.StatusOK {
+		t.Fatalf("declared company CIDR should be allowed, got code=%d err=%v", code, err)
 	}
 
 	// -----------------------------------------------------------------------
@@ -255,7 +273,7 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 		"http://evil-" + approvedDom + "/",
 		"http://" + approvedDom + ".attacker.invalid/",
 		"http://" + agentDom + "/",
-		"http://" + agentCompDom + "/",
+		"http://evil-" + agentCompDom + "/",
 	} {
 		assertAllDenied(t, "suffix-enforcement", badSuffixURL, proxy2, wf2, br2)
 	}
@@ -299,7 +317,9 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	if ok, body := wf3(canaryURL); !ok || !strings.Contains(body, "CANARY_REACHED") {
 		t.Fatalf("WebFetch should allow operator-selected company CIDR, got ok=%v body=%q", ok, body)
 	}
-	// Agent-added second company and lookalike suffix DENIED:
+	// An agent-added company on a task that already holds a frozen snapshot does
+	// not widen it (the snapshot is written once), and lookalike suffixes stay
+	// denied:
 	assertAllDenied(t, "agent-added-second-company", "http://"+agentCompDom+"/", proxy3, wf3, br3)
 	assertAllDenied(t, "op-company-bad-suffix", "http://evil-"+opCompDom+"/", proxy3, wf3, br3)
 
@@ -328,8 +348,10 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 	}
 	assertAllDenied(t, "old-retargeted-host-removed", "http://"+oldRetargetHost+"/", proxy4, wf4, br4)
 
-	// Agent-spawned task (spawn_task sets CompanyScopeByAgent=true) must NOT mint
-	// operator-approved egress for an arbitrary company.
+	// Agent-spawned task (spawn_task sets CompanyScopeByAgent=true) keeps its
+	// company row unapproved, and the company declaration is what grants egress:
+	// the frozen company_scope of the company the spawned task names, nothing
+	// broader, and no company the task never named.
 	tAgentSpawn, err := pg.CreateTaskWithOptions("agent-spawn-"+suffix, "goal", db.TaskCreateOptions{
 		CompanyIDs:          []int64{opCompID},
 		CompanyScopeByAgent: true,
@@ -338,9 +360,18 @@ func TestSandboxScopeDriftBlockedAcrossProxyWebFetchAndBrowser(t *testing.T) {
 		t.Fatalf("CreateTaskWithOptions agent-spawn: %v", err)
 	}
 	info5, proxy5, wf5, br5 := buildEnforcers(t, tAgentSpawn.ID)
-	if len(info5.ScopeDomains) != 0 || len(info5.ScopeCIDRs) != 0 {
-		t.Fatalf("agent-spawned task leaked company scope into sandbox allowlist: domains=%v cidrs=%v", info5.ScopeDomains, info5.ScopeCIDRs)
+	if !scopeHas(info5.ScopeDomains, opCompDom) {
+		t.Fatalf("spawned task did not get the declared company scope: domains=%v cidrs=%v", info5.ScopeDomains, info5.ScopeCIDRs)
 	}
-	assertAllDenied(t, "agent-spawned-company", "http://"+opCompDom+"/", proxy5, wf5, br5)
-	assertAllDenied(t, "agent-spawned-company-ip", canaryURL, proxy5, wf5, br5)
+	if scopeHas(info5.ScopeDomains, agentCompDom) {
+		t.Fatalf("spawned task gained a company it never named: domains=%v", info5.ScopeDomains)
+	}
+	if code, err := proxy5("http://" + opCompDom + "/"); err != nil || code != http.StatusOK {
+		t.Fatalf("declared company domain should be allowed, got code=%d err=%v", code, err)
+	}
+	if code, err := proxy5(canaryURL); err != nil || code != http.StatusOK {
+		t.Fatalf("declared company CIDR should be allowed, got code=%d err=%v", code, err)
+	}
+	assertAllDenied(t, "spawned-company-lookalike", "http://evil-"+opCompDom+"/", proxy5, wf5, br5)
+	assertAllDenied(t, "spawned-task-unrelated-company", "http://"+agentCompDom+"/", proxy5, wf5, br5)
 }

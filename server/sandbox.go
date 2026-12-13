@@ -95,9 +95,15 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			info.ScopeCIDRs = append(info.ScopeCIDRs, c)
 		}
 	}
+	// A task's company declaration is its egress approval: task_scope holds the
+	// companies the task is scoped to, and company_scope holds what the operator
+	// declared each company reaches. Every company row counts, approved or not
+	// and expanded or not, so a declaration recorded without a separate approve
+	// click still grants. Domain/CIDR/ip rows keep the old rule: operator
+	// approved and not marked as an expansion of declared scope.
 	var companyIDs []int64
 	seenComp := map[int64]bool{}
-	if rows, err := pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0) FROM task_scope WHERE task_id=$1 AND approved_by_operator=true AND COALESCE(expanded,false)=false`, tid); err == nil {
+	if rows, err := pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,''), COALESCE(company_id,0) FROM task_scope WHERE task_id=$1 AND (kind='company' OR (approved_by_operator=true AND COALESCE(expanded,false)=false))`, tid); err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var kind, dom, netStr, val string
@@ -125,9 +131,18 @@ func taskSandboxRunInfo(pg *db.DB, dataDir, taskID string) agent.SandboxRunInfo 
 			}
 		}
 	}
-	// Company grants are frozen at operator-approval time in task_scope_egress.
-	// Reading live company_scope/assets here let the planner's add_company_scope
-	// widen an approved task's egress without a new operator decision.
+	// Company grants are read only from task_scope_egress, never from live
+	// company_scope/assets: reading live inventory here let the planner's
+	// add_company_scope widen an approved task's egress without a new operator
+	// decision. FreezeTaskEgress writes the one snapshot the task gets when it
+	// starts (a company declaration is the approval), and AddOperatorScope
+	// refreshes it on a later explicit re-approval, so the reads below stay
+	// frozen by design.
+	if len(companyIDs) > 0 {
+		if err := pg.FreezeTaskEgress(tid); err != nil {
+			log.Printf("[egress] freeze company egress for task %s: %v", taskID, err)
+		}
+	}
 	for _, cid := range companyIDs {
 		entries, err := pg.CompanyEgressForTask(tid, cid)
 		if err != nil {

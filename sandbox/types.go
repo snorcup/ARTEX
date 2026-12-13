@@ -33,6 +33,11 @@ const (
 
 	DefaultProxyPort = 3128
 	DefaultSocksPort = 1080
+	// DefaultDNSPort is the egress proxy's resolver port on the task network.
+	// The worker's HostConfig.Dns points at the proxy there, so dig/host/nslookup
+	// answer for names the policy allows. It is container-internal: no host port
+	// is published for it.
+	DefaultDNSPort = 53
 
 	DefaultTimeoutMS = 600000
 	MaxTimeoutMS     = 3600000

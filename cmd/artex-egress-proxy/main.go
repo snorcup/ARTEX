@@ -74,8 +74,36 @@ func main() {
 
 	httpAddr := fmt.Sprintf(":%d", httpPort)
 	socksAddr := fmt.Sprintf(":%d", socksPort)
-	log.Printf("[egress-proxy] task=%s http=%s socks5=%s domains=%d cidrs=%d scope_file=%s reload=%s",
-		taskID, httpAddr, socksAddr, len(domains), len(cidrs), scopePath, reloadInterval)
+	dnsPort := envInt("ARTEX_DNS_PORT", 0)
+	dnsAddr := ""
+	if dnsPort > 0 {
+		dnsAddr = fmt.Sprintf(":%d", dnsPort)
+	}
+	log.Printf("[egress-proxy] task=%s http=%s socks5=%s dns=%s domains=%d cidrs=%d scope_file=%s reload=%s",
+		taskID, httpAddr, socksAddr, dnsAddr, len(domains), len(cidrs), scopePath, reloadInterval)
+	// The DNS listener answers the worker's resolver on the task network with
+	// exactly the names the policy allows and NXDOMAIN for everything else. It
+	// is container-internal; no host port is published for it. A failure here
+	// must not take the HTTP/SOCKS proxies down, so it is logged, not fatal.
+	//
+	// The resolver reads the policy per query through the same live source the
+	// proxies dial with, so a scope reload in place reaches DNS as well instead
+	// of only the HTTP/SOCKS path.
+	if dnsAddr != "" {
+		policyFn := func() *sandbox.EgressPolicy {
+			if proxy.Scope != nil {
+				if p := proxy.Scope.Current(); p != nil {
+					return p
+				}
+			}
+			return policy
+		}
+		go func() {
+			if err := sandbox.ListenAndServeDNS(ctx, dnsAddr, policyFn, logger); err != nil {
+				log.Printf("[egress-proxy] dns listener %s: %v", dnsAddr, err)
+			}
+		}()
+	}
 	if err := proxy.ListenAndServe(ctx, httpAddr, socksAddr); err != nil {
 		log.Fatalf("[egress-proxy] failed: %v", err)
 	}

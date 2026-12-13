@@ -133,3 +133,94 @@ func TestSandboxCompanyEgressFrozenAtApproval(t *testing.T) {
 		t.Fatalf("revoked company grant still grants egress: domains=%v cidrs=%v", domains, cidrs)
 	}
 }
+
+// TestSandboxCompanyDeclarationGrantsEgress is the contract that the company
+// declaration is the egress approval: a task scoped to a company gets that
+// company's declared company_scope rules at task start, even when no task_scope
+// row for it is operator-approved. It also pins the frozen-by-design property:
+// a later company scope write does not widen a task whose snapshot exists.
+func TestSandboxCompanyDeclarationGrantsEgress(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("ARTEX_PG_DSN"))
+	if dsn == "" {
+		t.Skip("ARTEX_PG_DSN not set")
+	}
+	pg, err := db.Open(dsn)
+	if err != nil {
+		db.SkipPGUnavailable(t, err)
+	}
+	t.Cleanup(func() { _ = pg.Close() })
+
+	suffix := strconv.FormatInt(time.Now().UnixNano(), 36)
+	declaredDom := "declared-" + suffix + ".test"
+	declaredCIDR := "203.0.113.0/24"
+	compID, _, _, _, _, err := pg.Companies().CreateCompanyWithScope(
+		"DeclaredCo-"+suffix, "",
+		[]db.ScopeInput{
+			{Kind: "domain", Value: declaredDom},
+			{Kind: "cidr", Value: declaredCIDR},
+		},
+		"test fixture",
+	)
+	if err != nil {
+		t.Fatalf("CreateCompanyWithScope: %v", err)
+	}
+
+	// CompanyScopeByAgent records the company on the task without an operator
+	// approval click, which is the live state this fix has to honour.
+	task, err := pg.CreateTaskWithOptions("declared-"+suffix, "goal", db.TaskCreateOptions{
+		CompanyIDs:          []int64{compID},
+		CompanyScopeByAgent: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateTaskWithOptions: %v", err)
+	}
+	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
+	taskID := strconv.FormatInt(task.ID, 10)
+
+	rows, err := pg.Assets().ListTaskScope(task.ID)
+	if err != nil {
+		t.Fatalf("ListTaskScope: %v", err)
+	}
+	if len(rows) == 0 {
+		t.Fatal("task has no scope rows")
+	}
+	for _, r := range rows {
+		if r.ApprovedByOperator {
+			t.Fatalf("fixture is wrong: row %d is operator-approved: %+v", r.ID, r)
+		}
+	}
+	var frozenBefore int
+	if err := pg.QueryRow(`SELECT count(*) FROM task_scope_egress WHERE task_id=$1`, task.ID).Scan(&frozenBefore); err != nil {
+		t.Fatalf("count frozen: %v", err)
+	}
+	if frozenBefore != 0 {
+		t.Fatalf("fixture is wrong: %d egress rows already frozen", frozenBefore)
+	}
+
+	info := taskSandboxRunInfo(pg, t.TempDir(), taskID)
+	if !scopeHas(info.ScopeDomains, declaredDom) || !scopeHas(info.ScopeCIDRs, declaredCIDR) {
+		t.Fatalf("company declaration did not reach egress scope: domains=%v cidrs=%v", info.ScopeDomains, info.ScopeCIDRs)
+	}
+
+	var frozenAfter int
+	if err := pg.QueryRow(`SELECT count(*) FROM task_scope_egress WHERE task_id=$1`, task.ID).Scan(&frozenAfter); err != nil {
+		t.Fatalf("count frozen: %v", err)
+	}
+	if frozenAfter == 0 {
+		t.Fatalf("task start wrote no frozen egress rows")
+	}
+
+	// The snapshot is written once: a later write to the company scope must not
+	// silently widen a task whose grant was already frozen.
+	injectedDom := "widened-" + suffix + ".test"
+	if added, _, _, errs := pg.Companies().AddScope(compID, []string{injectedDom}, "agent widen after start"); added != 1 {
+		t.Fatalf("company scope write: added=%d errs=%v", added, errs)
+	}
+	info = taskSandboxRunInfo(pg, t.TempDir(), taskID)
+	if scopeHas(info.ScopeDomains, injectedDom) {
+		t.Fatalf("post-start company write widened the task egress: domains=%v", info.ScopeDomains)
+	}
+	if !scopeHas(info.ScopeDomains, declaredDom) {
+		t.Fatalf("declared domain disappeared from scope: domains=%v", info.ScopeDomains)
+	}
+}
